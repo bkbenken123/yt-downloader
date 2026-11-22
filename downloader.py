@@ -24,8 +24,8 @@ from typing import Iterable, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 SCRIPT_DIR = os.path.abspath(os.path.dirname(__file__))
-APP_VERSION = "2026.11.22.1"
-FFMPEG_BUILD_PROFILE = "all-vendors-win-linux-v6-direct-subtree-build"
+APP_VERSION = "2026.11.22.3"
+FFMPEG_BUILD_PROFILE = "all-vendors-win-linux-v8-independent-upstream-checkouts"
 WINDOWS_FFMPEG_BUILD_TOOLCHAIN: Optional[str] = None
 AMD_PCI_VENDOR_ID = "0x1002"
 INTEL_PCI_VENDOR_ID = "0x8086"
@@ -285,14 +285,41 @@ def _ffmpeg_source_checkout_exists() -> bool:
     return os.path.isfile(os.path.join(FFMPEG_SOURCE_DIR, "configure"))
 
 
+def _ffmpeg_source_tree_id() -> Optional[str]:
+    """Fingerprint the actual FFmpeg source revision for either clone or legacy subtree layouts."""
+    git = shutil.which("git")
+    if not git or not _ffmpeg_source_checkout_exists():
+        return None
+
+    source_root = _normalized_path(FFMPEG_SOURCE_DIR)
+    actual_root = _git_worktree_root(git, FFMPEG_SOURCE_DIR)
+    if actual_root == source_root:
+        command = [git, "rev-parse", "HEAD^{tree}"]
+        cwd = FFMPEG_SOURCE_DIR
+    elif actual_root == _normalized_path(APP_SOURCE_DIR):
+        prefix = os.path.relpath(FFMPEG_SOURCE_DIR, APP_SOURCE_DIR).replace(os.sep, "/")
+        command = [git, "rev-parse", f"HEAD:{prefix}"]
+        cwd = APP_SOURCE_DIR
+    else:
+        return None
+
+    code, output = _run_update_command(command, timeout=30, cwd=cwd)
+    if code != 0 or not output.strip():
+        return None
+    return output.strip().splitlines()[-1]
+
+
 def _ffmpeg_build_profile_ready() -> bool:
     try:
         with open(FFMPEG_BUILD_MARKER, "r", encoding="utf-8") as handle:
             data = json.load(handle)
+        source_tree = _ffmpeg_source_tree_id()
         return (
             isinstance(data, dict)
             and data.get("profile") == FFMPEG_BUILD_PROFILE
             and data.get("platform") == sys.platform
+            and bool(source_tree)
+            and data.get("source_tree") == source_tree
         )
     except Exception:
         return False
@@ -301,8 +328,14 @@ def _ffmpeg_build_profile_ready() -> bool:
 def _write_ffmpeg_build_profile() -> None:
     os.makedirs(FFMPEG_OUTPUT_DIR, exist_ok=True)
     temporary = FFMPEG_BUILD_MARKER + ".tmp"
+    profile = {
+        "profile": FFMPEG_BUILD_PROFILE,
+        "platform": sys.platform,
+        "source_tree": _ffmpeg_source_tree_id(),
+        "toolchain": WINDOWS_FFMPEG_BUILD_TOOLCHAIN if sys.platform == "win32" else "native",
+    }
     with open(temporary, "w", encoding="utf-8") as handle:
-        json.dump({"profile": FFMPEG_BUILD_PROFILE, "platform": sys.platform}, handle, indent=2)
+        json.dump(profile, handle, indent=2)
         handle.write("\n")
     os.replace(temporary, FFMPEG_BUILD_MARKER)
 
@@ -1341,6 +1374,39 @@ def _git_checkout_ready(path: str, required_relpath: str) -> bool:
     return os.path.isfile(os.path.join(path, *required_relpath.split("/")))
 
 
+def _git_worktree_root(git: str, path: str) -> Optional[str]:
+    """Return the actual Git worktree root for a path, not merely whether it is inside Git."""
+    code, output = _run_update_command(
+        [git, "rev-parse", "--show-toplevel"], timeout=30, cwd=path,
+    )
+    if code != 0 or not output.strip():
+        return None
+    return os.path.normcase(os.path.realpath(os.path.abspath(output.strip())))
+
+
+def _normalized_path(path: str) -> str:
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
+def _app_tracks_subtree_file(git: str, prefix: str, required_relpath: str) -> bool:
+    """Check that the expected source file is tracked by the parent application repository."""
+    tracked_path = "/".join(part for part in (prefix.replace("\\", "/"), required_relpath) if part)
+    code, _ = _run_update_command(
+        [git, "ls-files", "--error-unmatch", "--", tracked_path],
+        timeout=30, cwd=APP_SOURCE_DIR,
+    )
+    return code == 0
+
+
+def _app_has_subtree_history(git: str, prefix: str) -> bool:
+    """Require Git subtree metadata so a copied directory is not mistaken for an updateable subtree."""
+    code, output = _run_update_command(
+        [git, "log", "--all", "--format=%H", f"--grep=git-subtree-dir: {prefix}"],
+        timeout=30, cwd=APP_SOURCE_DIR,
+    )
+    return code == 0 and bool(output.strip())
+
+
 def _prepare_git_dependency(path: str, url: str, required_relpath: str, label: str, log) -> bool:
     git = shutil.which("git")
     if _git_checkout_ready(path, required_relpath):
@@ -1374,53 +1440,124 @@ def _pull_git_subtree(git: str, prefix: str, url: str, branch: str = "master") -
     return code == 0, output
 
 
-def _add_git_subtree(git: str, prefix: str, url: str, branch: str = "master") -> tuple[bool, str]:
+def _canonical_git_url(value: str) -> str:
+    """Normalize common Git URL spellings for safe origin validation."""
+    normalized = str(value or "").strip().rstrip("/").lower()
+    if normalized.endswith(".git"):
+        normalized = normalized[:-4]
+    return normalized
+
+
+def _git_origin_matches(git: str, path: str, urls: str | Iterable[str]) -> bool:
     code, output = _run_update_command(
-        [git, "subtree", "add", "--prefix=" + prefix, url, branch, "--squash"],
-        timeout=1800,
-        cwd=APP_SOURCE_DIR,
+        [git, "remote", "get-url", "origin"], timeout=15, cwd=path,
     )
-    return code == 0, output
-
-
-def _ensure_embedded_git_subtree(
-    path: str, url: str, required_relpath: str, label: str, log,
-    branch: str = "master",
-) -> bool:
-    """Ensure a source directory is supplied by the application's Git subtree."""
-    git = shutil.which("git")
-    if not git:
-        log(f"ERROR: Git is required to manage the {label} subtree.")
+    if code != 0 or not output.strip():
         return False
-    if not _app_git_checkout(git):
-        log(f"ERROR: {APP_SOURCE_DIR} must be the root of a Git checkout to manage {label} as a subtree.")
-        return False
+    allowed = (urls,) if isinstance(urls, str) else tuple(urls)
+    actual = _canonical_git_url(output.splitlines()[-1])
+    return actual in {_canonical_git_url(item) for item in allowed}
 
-    prefix = os.path.relpath(path, APP_SOURCE_DIR).replace(os.sep, "/")
-    if _git_checkout_ready(path, required_relpath):
-        nested_git = os.path.join(path, ".git")
-        if os.path.exists(nested_git):
-            log(
-                f"ERROR: {label} at {path} is still an independent Git clone, not an application Git subtree. "
-                "Move/remove that clone and add the subtree once; this script will not delete it automatically."
-            )
-            return False
+
+def _clear_empty_checkout_destination(path: str, label: str, log) -> bool:
+    """Remove only an empty directory left by a failed first-run Git operation."""
+    if not os.path.isdir(path) or os.path.islink(path):
         return True
+    try:
+        if os.listdir(path):
+            return True
+        os.rmdir(path)
+        log(f"Removed the empty {label} destination left by an earlier incomplete setup.")
+        return True
+    except OSError as exc:
+        log(f"ERROR: Could not clear the empty {label} destination at {path}: {exc}")
+        return False
+
+
+def _clone_upstream_checkout(
+    git: str, path: str, urls: str | Iterable[str], required_relpath: str,
+    label: str, log, branch: str = "master",
+) -> bool:
+    """Clone an upstream project into binaries/ without modifying the app Git repository."""
+    candidates = (urls,) if isinstance(urls, str) else tuple(urls)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    for repo_url in candidates:
+        log(f"Cloning {label} into {path} from {repo_url}...")
+        code = _run_streamed_process(
+            [git, "clone", "--depth", "1", "--branch", branch, repo_url, path], log,
+        )
+        if code == 0 and _git_checkout_ready(path, required_relpath):
+            log(f"{label} source checkout created successfully.")
+            return True
+        # The destination did not exist before this function was called, so a
+        # partial directory created by this failed clone is safe to remove.
+        if os.path.isdir(path) and not os.path.islink(path):
+            try:
+                shutil.rmtree(path)
+            except OSError as exc:
+                log(f"ERROR: Could not remove incomplete {label} clone at {path}: {exc}")
+                return False
+        elif os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError as exc:
+                log(f"ERROR: Could not remove incomplete {label} clone at {path}: {exc}")
+                return False
+    log(f"ERROR: Could not clone {label} from any configured upstream URL.")
+    return False
+
+
+def _ensure_upstream_git_checkout(
+    path: str, urls: str | Iterable[str], required_relpath: str,
+    label: str, log, branch: str = "master",
+) -> bool:
+    """Ensure source exists, without requiring a clean parent app worktree or Git subtree."""
+    git = shutil.which("git")
+    if not _clear_empty_checkout_destination(path, label, log):
+        return False
+    if _git_checkout_ready(path, required_relpath):
+        if not git:
+            log(f"WARNING: Git was not found; using the existing {label} source without update support.")
+            return True
+
+        actual_root = _git_worktree_root(git, path)
+        if actual_root == _normalized_path(path):
+            if not _git_origin_matches(git, path, urls):
+                log(
+                    f"WARNING: {label} exists as a Git checkout, but its origin does not match the configured upstream. "
+                    "The existing source will be used without changing its remote."
+                )
+            else:
+                log(f"{label} independent Git checkout is present at {path}.")
+            return True
+
+        if actual_root == _normalized_path(APP_SOURCE_DIR):
+            prefix = os.path.relpath(path, APP_SOURCE_DIR).replace(os.sep, "/")
+            if _app_tracks_subtree_file(git, prefix, required_relpath):
+                log(
+                    f"Using the existing {label} source tracked by the application repository. "
+                    "No parent-repository changes are required."
+                )
+                return True
+            log(f"ERROR: {label} is inside the app Git worktree but is not tracked by it.")
+            return False
+
+        if actual_root is None:
+            log(
+                f"WARNING: {label} source exists but is not a Git checkout; "
+                "using it without automatic upstream updates."
+            )
+            return True
+        log(f"ERROR: {label} source belongs to an unexpected Git worktree: {actual_root}")
+        return False
 
     if os.path.exists(path):
-        log(f"ERROR: {path} exists but is not a valid {label} subtree.")
+        log(f"ERROR: {path} exists but does not contain a valid {label} source checkout.")
         return False
-
-    log(f"Adding {label} as an embedded Git subtree at {prefix}...")
-    added, output = _add_git_subtree(git, prefix, url, branch)
-    if output:
-        for line in output.splitlines():
-            if line.strip():
-                log(f"[{label}-subtree] {line}")
-    if not added or not _git_checkout_ready(path, required_relpath):
-        log(f"ERROR: Could not add the {label} Git subtree at {prefix}.")
+    if not git:
+        log(f"ERROR: Git was not found, so {label} cannot be cloned.")
         return False
-    return True
+    return _clone_upstream_checkout(git, path, urls, required_relpath, label, log, branch)
 
 
 def _msys2_package_prefix(msystem: Optional[str]) -> Optional[str]:
@@ -1714,6 +1851,7 @@ def _build_ffmpeg_windows(log) -> bool:
     if not workspace:
         return False
     source_path_for_configure = _windows_short_path(FFMPEG_SOURCE_DIR)
+    build_path_for_configure = _windows_short_path(workspace)
     if re.search(r"\s", source_path_for_configure):
         log(
             "ERROR: FFmpeg requires a whitespace-free source path for this out-of-tree Windows build, "
@@ -1721,12 +1859,20 @@ def _build_ffmpeg_windows(log) -> bool:
             "or move the project to a path without spaces."
         )
         return False
+    if re.search(r"\s", build_path_for_configure):
+        log(
+            "ERROR: FFmpeg's Windows build path still contains spaces after requesting its 8.3 short path. "
+            "Enable 8.3 short names for the source volume or move the project to a path without spaces. "
+            f"The intended build directory remains: {workspace}"
+        )
+        return False
+    log(f"FFmpeg build files will be generated in the actual folder: {workspace}")
     staged_install = os.path.join(workspace, "_shared_install")
 
     if toolchain == "msys2":
         bash, toolchain_bin, msystem = msys2_tools
         env = os.environ.copy()
-        env["FFMPEG_BUILD_WINDOWS"] = workspace
+        env["FFMPEG_BUILD_WINDOWS"] = build_path_for_configure
         env["FFMPEG_SOURCE_WINDOWS"] = source_path_for_configure
         env["CHERE_INVOKING"] = "1"
         env["MSYS2_PATH_TYPE"] = "inherit"
@@ -1819,7 +1965,7 @@ else
 fi
 
 if [ -f ffbuild/config.mak ]; then
-    echo "Removing the previous static/partial FFmpeg configuration..."
+    echo "Cleaning the previous FFmpeg build state in binaries/ffmpeg-build..."
     make distclean || exit $?
 fi
 rm -rf "$INSTALLROOT"
@@ -1853,9 +1999,13 @@ if [ "$CONFIGURE_STATUS" -ne 0 ]; then
 fi
 
 JOBS="${NUMBER_OF_PROCESSORS:-4}"
-echo "Compiling FFmpeg shared build with $JOBS parallel job(s)..."
-make -j"$JOBS" || exit $?
-echo "Installing ffmpeg.exe, ffprobe.exe and FFmpeg DLLs into the staging folder..."
+echo "Compiling FFmpeg 'all' target in $BUILDROOT with $JOBS parallel job(s)..."
+make -j"$JOBS" V=1 all || exit $?
+if [ ! -f ffmpeg.exe ] || [ ! -f ffprobe.exe ]; then
+    echo "ERROR: FFmpeg make all completed without producing ffmpeg.exe and ffprobe.exe in the build directory."
+    exit 94
+fi
+echo "Installing the freshly compiled ffmpeg.exe, ffprobe.exe and FFmpeg DLLs into the staging folder..."
 make install || exit $?
 """
         log(f"FFmpeg build shell: {bash}")
@@ -1866,7 +2016,7 @@ make install || exit $?
         lame_runtime_dll = None
     else:
         bash, make, env, shell_usr_bin = msvc_tools
-        env["FFMPEG_BUILD_WINDOWS"] = workspace
+        env["FFMPEG_BUILD_WINDOWS"] = build_path_for_configure
         env["FFMPEG_SOURCE_WINDOWS"] = source_path_for_configure
         amf_include = _prepare_windows_amf_headers(workspace, log)
         lame_paths = _prepare_msvc_lame(workspace, env, log)
@@ -1919,7 +2069,7 @@ if ! command -v nasm.exe >/dev/null 2>&1 && ! command -v nasm >/dev/null 2>&1; t
     EXTRA_FLAGS+=(--disable-x86asm)
 fi
 if [ -f ffbuild/config.mak ]; then
-    echo "Removing the previous FFmpeg configuration before changing toolchains..."
+    echo "Cleaning the previous FFmpeg build state in binaries/ffmpeg-build..."
     make distclean || exit $?
 fi
 rm -rf "$INSTALLROOT"
@@ -1952,9 +2102,13 @@ if [ "$CONFIGURE_STATUS" -ne 0 ]; then
     exit "$CONFIGURE_STATUS"
 fi
 JOBS="${NUMBER_OF_PROCESSORS:-4}"
-echo "Compiling FFmpeg shared build with MSVC and $JOBS parallel job(s)..."
-make -j"$JOBS" || exit $?
-echo "Installing ffmpeg.exe, ffprobe.exe and FFmpeg DLLs into the staging folder..."
+echo "Compiling FFmpeg 'all' target with MSVC in $BUILDROOT using $JOBS parallel job(s)..."
+make -j"$JOBS" V=1 all || exit $?
+if [ ! -f ffmpeg.exe ] || [ ! -f ffprobe.exe ]; then
+    echo "ERROR: FFmpeg make all completed without producing ffmpeg.exe and ffprobe.exe in the build directory."
+    exit 94
+fi
+echo "Installing the freshly compiled ffmpeg.exe, ffprobe.exe and FFmpeg DLLs into the staging folder..."
 make install || exit $?
 """.replace("__LAME_INCLUDE__", lame_include).replace("__LAME_LIB__", lame_lib)
         log(f"FFmpeg build shell: {bash}")
@@ -2283,7 +2437,12 @@ def _build_ffmpeg_posix(log) -> bool:
     if _run_streamed_process(configure_args, log, cwd=build_dir, env=env) != 0:
         return False
     jobs = str(os.cpu_count() or 4)
-    if _run_streamed_process([make, f"-j{jobs}"], log, cwd=build_dir, env=env) != 0:
+    log(f"Compiling FFmpeg 'all' target in {build_dir} with {jobs} parallel job(s)...")
+    if _run_streamed_process([make, f"-j{jobs}", "V=1", "all"], log, cwd=build_dir, env=env) != 0:
+        return False
+    expected_tools = (os.path.join(build_dir, "ffmpeg"), os.path.join(build_dir, "ffprobe"))
+    if not all(os.path.isfile(path) for path in expected_tools):
+        log("ERROR: FFmpeg make all completed without producing ffmpeg and ffprobe in the build tree.")
         return False
     if _run_streamed_process([make, "install"], log, cwd=build_dir, env=env) != 0:
         return False
@@ -2332,82 +2491,63 @@ def check_ffmpeg_update_available(log) -> tuple[bool, bool, str]:
         message = "Git was not found on PATH, so FFmpeg update availability could not be checked."
         log(f"WARNING: {message}")
         return False, False, message
-    probe_code, probe_output = _run_update_command(
-        [git, "rev-parse", "--is-inside-work-tree"], timeout=30, cwd=FFMPEG_SOURCE_DIR,
-    )
-    is_git_checkout = probe_code == 0 and probe_output.strip().lower().endswith("true")
-    if not is_git_checkout:
-        message = (
-            "FFmpeg binaries/ffmpeg is an embedded Git subtree; use Settings -> "
-            "Check / Update Tools & App to pull it."
+
+    actual_root = _git_worktree_root(git, FFMPEG_SOURCE_DIR)
+    if actual_root == _normalized_path(FFMPEG_SOURCE_DIR):
+        if not _git_origin_matches(git, FFMPEG_SOURCE_DIR, FFMPEG_GIT_URLS):
+            message = "FFmpeg is a Git checkout, but its origin is not one of the configured upstream repositories."
+            log(f"WARNING: {message}")
+            return False, False, message
+        fetch_code, fetch_output = _run_update_command(
+            [git, "fetch", "--quiet", "--prune", "origin"], timeout=300, cwd=FFMPEG_SOURCE_DIR,
         )
-        log(f"WARNING: {message}")
-        return False, False, message
-    head_code, head_output = _run_update_command(
-        [git, "rev-parse", "HEAD"], timeout=30, cwd=FFMPEG_SOURCE_DIR,
-    )
-    if head_code != 0 or not head_output.strip():
-        message = "Could not read the current FFmpeg Git revision while checking for updates."
-        log(f"WARNING: {message}")
-        return False, False, message
-    head_revision = head_output.strip().splitlines()[-1]
-    log("Checking FFmpeg Git checkout for available updates...")
-    fetch_code, fetch_output = _run_update_command(
-        [git, "fetch", "--quiet", "--prune", "origin"], timeout=300, cwd=FFMPEG_SOURCE_DIR,
-    )
-    if fetch_code != 0:
-        message = "Could not check FFmpeg for updates from origin; the existing source/build are unchanged."
-        log(f"WARNING: {message}")
-        if fetch_output:
-            log(f"[ffmpeg-git] {fetch_output.splitlines()[-1]}")
-        return False, False, message
-    upstream_code, upstream_output = _run_update_command(
-        [git, "rev-parse", "@{u}"], timeout=30, cwd=FFMPEG_SOURCE_DIR,
-    )
-    if upstream_code != 0 or not upstream_output.strip():
-        branch_code, branch_output = _run_update_command(
-            [git, "rev-parse", "--abbrev-ref", "HEAD"], timeout=30, cwd=FFMPEG_SOURCE_DIR,
+        if fetch_code != 0:
+            message = "Could not contact the FFmpeg upstream to check for updates; the local source was retained."
+            log(f"WARNING: {message}")
+            if fetch_output:
+                log(f"[ffmpeg-git] {fetch_output.splitlines()[-1]}")
+            return False, False, message
+        count_code, count_output = _run_update_command(
+            [git, "rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+            timeout=30, cwd=FFMPEG_SOURCE_DIR,
         )
-        branch = branch_output.strip().splitlines()[-1] if branch_code == 0 and branch_output.strip() else ""
-        if branch and branch != "HEAD":
-            upstream_code, upstream_output = _run_update_command(
-                [git, "rev-parse", f"origin/{branch}"], timeout=30, cwd=FFMPEG_SOURCE_DIR,
+        if count_code != 0:
+            message = "FFmpeg was fetched, but its upstream tracking branch could not be compared."
+            log(f"WARNING: {message}")
+            return False, False, message
+        try:
+            ahead, behind = (int(value) for value in count_output.split()[:2])
+        except (TypeError, ValueError):
+            message = "FFmpeg was fetched, but Git returned an unreadable revision comparison."
+            log(f"WARNING: {message}")
+            return False, False, message
+        if behind > 0 and ahead == 0:
+            message = f"FFmpeg update is available ({behind} upstream commit(s)); open Settings to install it."
+            log(message)
+            return True, True, message
+        if ahead > 0 and behind == 0:
+            message = f"FFmpeg source is locally ahead of upstream by {ahead} commit(s); no update was applied."
+            log(message)
+            return True, False, message
+        if ahead and behind:
+            message = "FFmpeg local and upstream histories have diverged; automatic update was not attempted."
+            log(f"WARNING: {message}")
+            return False, False, message
+        message = "FFmpeg source is already up to date."
+        log(message)
+        return True, False, message
+
+    if actual_root == _normalized_path(APP_SOURCE_DIR):
+        prefix = os.path.relpath(FFMPEG_SOURCE_DIR, APP_SOURCE_DIR).replace(os.sep, "/")
+        if _app_tracks_subtree_file(git, prefix, "configure") and _app_has_subtree_history(git, prefix):
+            message = (
+                "FFmpeg is an existing application Git subtree. Its updates are handled through the app repository; "
+                "the updater will not rewrite a dirty parent worktree."
             )
-    if upstream_code != 0 or not upstream_output.strip():
-        message = "FFmpeg remote metadata was fetched, but the upstream revision could not be determined."
-        log(f"WARNING: {message}")
-        return False, False, message
-    upstream_revision = upstream_output.strip().splitlines()[-1]
-    if head_revision == upstream_revision:
-        message = f"No FFmpeg update is available. Source is up to date at {head_revision[:12]}."
-        log(message)
-        return True, False, message
-    ancestor_code, _ = _run_update_command(
-        [git, "merge-base", "--is-ancestor", head_revision, upstream_revision],
-        timeout=30, cwd=FFMPEG_SOURCE_DIR,
-    )
-    if ancestor_code == 0:
-        message = (
-            f"FFmpeg update is available: {head_revision[:12]} -> {upstream_revision[:12]}. "
-            "Open Settings and click Check / Update FFmpeg to install it."
-        )
-        log(message)
-        return True, True, message
-    reverse_ancestor_code, _ = _run_update_command(
-        [git, "merge-base", "--is-ancestor", upstream_revision, head_revision],
-        timeout=30, cwd=FFMPEG_SOURCE_DIR,
-    )
-    if reverse_ancestor_code == 0:
-        message = (
-            f"No FFmpeg update is available from origin; the local checkout is ahead "
-            f"({head_revision[:12]} vs {upstream_revision[:12]})."
-        )
-        log(message)
-        return True, False, message
-    message = (
-        "FFmpeg local and upstream Git histories have diverged, so update availability cannot be "
-        "reported as a normal fast-forward update. The manual updater will leave this checkout unchanged."
-    )
+            log(message)
+            return True, False, message
+
+    message = "FFmpeg is not a recognized standalone upstream checkout or tracked application subtree."
     log(f"WARNING: {message}")
     return False, False, message
 
@@ -2419,37 +2559,82 @@ def update_ffmpeg_source_checkout(log) -> tuple[bool, bool, str]:
         return False, False, message
     git = shutil.which("git")
     if not git:
-        message = "Git was not found on PATH, so FFmpeg updates cannot be checked."
+        message = "Git was not found on PATH, so FFmpeg updates cannot be installed."
         log(f"ERROR: {message}")
         return False, False, message
-    git_probe_code, git_probe_output = _run_update_command(
-        [git, "rev-parse", "--is-inside-work-tree"], timeout=30, cwd=FFMPEG_SOURCE_DIR,
-    )
-    is_git_checkout = git_probe_code == 0 and git_probe_output.strip().lower().endswith("true")
-    if is_git_checkout:
+
+    actual_root = _git_worktree_root(git, FFMPEG_SOURCE_DIR)
+    if actual_root == _normalized_path(FFMPEG_SOURCE_DIR):
+        if not _git_origin_matches(git, FFMPEG_SOURCE_DIR, FFMPEG_GIT_URLS):
+            message = "FFmpeg source origin does not match the configured upstream repositories; source was left unchanged."
+            log(f"ERROR: {message}")
+            return False, False, message
+        before_code, before_output = _run_update_command(
+            [git, "rev-parse", "HEAD"], timeout=30, cwd=FFMPEG_SOURCE_DIR,
+        )
+        if before_code != 0 or not before_output.strip():
+            message = "Could not read the FFmpeg source revision before updating."
+            log(f"ERROR: {message}")
+            return False, False, message
+        before_revision = before_output.strip().splitlines()[-1]
+        log(f"Updating FFmpeg standalone Git checkout at {FFMPEG_SOURCE_DIR}...")
+        pull_code, pull_output = _run_update_command(
+            [git, "pull", "--ff-only"], timeout=900, cwd=FFMPEG_SOURCE_DIR,
+        )
+        if pull_output:
+            for line in pull_output.splitlines():
+                if line.strip():
+                    log(f"[ffmpeg-git] {line}")
+        if pull_code != 0:
+            message = "FFmpeg update failed; its existing source and compiled build were left in place."
+            log(f"ERROR: {message}")
+            return False, False, message
+        after_code, after_output = _run_update_command(
+            [git, "rev-parse", "HEAD"], timeout=30, cwd=FFMPEG_SOURCE_DIR,
+        )
+        if after_code != 0 or not after_output.strip():
+            message = "FFmpeg pull completed, but the new source revision could not be verified."
+            log(f"ERROR: {message}")
+            return False, False, message
+        after_revision = after_output.strip().splitlines()[-1]
+        changed = before_revision != after_revision
         message = (
-            "binaries/ffmpeg is still an independent Git clone, not an application Git subtree. "
-            "Convert it to a subtree before updating; the existing source folder was left untouched."
+            f"FFmpeg source updated: {before_revision[:12]} -> {after_revision[:12]}. Rebuild required."
+            if changed else "FFmpeg source is already up to date. No rebuild is needed."
         )
-        log(f"ERROR: {message}")
-        return False, False, message
-    if not is_git_checkout:
-        log(
-            "FFmpeg source folder is an embedded Git subtree. "
-            "Pulling subtree updates..."
+        log(message)
+        return True, changed, message
+
+    if actual_root == _normalized_path(APP_SOURCE_DIR):
+        prefix = os.path.relpath(FFMPEG_SOURCE_DIR, APP_SOURCE_DIR).replace(os.sep, "/")
+        if not _app_tracks_subtree_file(git, prefix, "configure") or not _app_has_subtree_history(git, prefix):
+            message = "FFmpeg source is tracked by the app but has no Git subtree metadata; update was not attempted."
+            log(f"ERROR: {message}")
+            return False, False, message
+        status_code, status_output = _run_update_command(
+            [git, "status", "--porcelain"], timeout=30, cwd=APP_SOURCE_DIR,
         )
+        if status_code != 0 or status_output.strip():
+            message = (
+                "FFmpeg is an embedded subtree, but the application repository has uncommitted changes. "
+                "Commit or stash those changes before updating this legacy subtree; nothing was modified."
+            )
+            log(f"ERROR: {message}")
+            return False, False, message
         before_code, before_output = _run_update_command(
             [git, "rev-parse", "HEAD"], timeout=30, cwd=APP_SOURCE_DIR,
         )
         if before_code != 0 or not before_output.strip():
-            message = "Could not read the application Git revision before updating the FFmpeg subtree."
+            message = "Could not read the application revision before updating the FFmpeg subtree."
             log(f"ERROR: {message}")
             return False, False, message
         before_revision = before_output.strip().splitlines()[-1]
-        prefix = os.path.relpath(FFMPEG_SOURCE_DIR, APP_SOURCE_DIR).replace(os.sep, "/")
+        last_output = ""
         for repo_url in FFMPEG_GIT_URLS:
+            log(f"Pulling FFmpeg subtree updates from {repo_url}...")
             pulled, output = _pull_git_subtree(git, prefix, repo_url, "master")
             if output:
+                last_output = output
                 for line in output.splitlines():
                     if line.strip():
                         log(f"[ffmpeg-subtree] {line}")
@@ -2457,67 +2642,30 @@ def update_ffmpeg_source_checkout(log) -> tuple[bool, bool, str]:
                 after_code, after_output = _run_update_command(
                     [git, "rev-parse", "HEAD"], timeout=30, cwd=APP_SOURCE_DIR,
                 )
-                if after_code != 0 or not after_output.strip():
-                    message = "FFmpeg subtree pull completed, but the application revision could not be verified."
-                    log(f"ERROR: {message}")
-                    return False, False, message
-                after_revision = after_output.strip().splitlines()[-1]
-                changed = before_revision != after_revision
-                if changed:
-                    message = "FFmpeg Git subtree was updated. Rebuilding the compiled FFmpeg output now."
-                else:
-                    message = "FFmpeg Git subtree is already up to date. No rebuild is needed."
-                log(message)
-                return True, changed, message
-        message = "Could not pull the FFmpeg Git subtree. The existing source tree and compiled FFmpeg were left unchanged."
+                if after_code == 0 and after_output.strip():
+                    after_revision = after_output.strip().splitlines()[-1]
+                    changed = before_revision != after_revision
+                    message = (
+                        "FFmpeg subtree updated. Rebuilding the compiled FFmpeg output now."
+                        if changed else "FFmpeg subtree is already up to date."
+                    )
+                    log(message)
+                    return True, changed, message
+        message = "Could not update the FFmpeg subtree; its existing source was left unchanged."
         log(f"ERROR: {message}")
+        if last_output:
+            log(f"[ffmpeg-subtree] {last_output.splitlines()[-1]}")
         return False, False, message
-    before_code, before_output = _run_update_command(
-        [git, "rev-parse", "HEAD"], timeout=30, cwd=FFMPEG_SOURCE_DIR,
-    )
-    if before_code != 0 or not before_output.strip():
-        message = "Could not read the current FFmpeg Git revision."
-        log(f"ERROR: {message}")
-        if before_output:
-            log(before_output.splitlines()[-1])
-        return False, False, message
-    before_revision = before_output.strip().splitlines()[-1]
-    log(f"Checking FFmpeg Git checkout for updates: {FFMPEG_SOURCE_DIR}")
-    log("FFmpeg source update: git pull --ff-only")
-    pull_code, pull_output = _run_update_command(
-        [git, "pull", "--ff-only"], timeout=300, cwd=FFMPEG_SOURCE_DIR,
-    )
-    if pull_output:
-        for line in pull_output.splitlines():
-            if line.strip():
-                log(f"[ffmpeg-git] {line}")
-    if pull_code != 0:
-        message = "FFmpeg Git update failed; the existing source checkout and compiled build were left in place."
-        log(f"ERROR: {message}")
-        return False, False, message
-    after_code, after_output = _run_update_command(
-        [git, "rev-parse", "HEAD"], timeout=30, cwd=FFMPEG_SOURCE_DIR,
-    )
-    if after_code != 0 or not after_output.strip():
-        message = "FFmpeg was pulled, but the new Git revision could not be read."
-        log(f"ERROR: {message}")
-        return False, False, message
-    after_revision = after_output.strip().splitlines()[-1]
-    changed = before_revision != after_revision
-    if not changed:
-        message = f"FFmpeg source is already up to date at {after_revision[:12]}. No rebuild is needed."
-        log(message)
-        return True, False, message
-    log(f"FFmpeg source updated: {before_revision[:12]} -> {after_revision[:12]}")
-    message = "FFmpeg source was updated. Rebuilding the compiled FFmpeg output now."
-    log(message)
-    return True, True, message
+
+    message = "FFmpeg source is not a recognized upstream Git checkout; update was not attempted."
+    log(f"ERROR: {message}")
+    return False, False, message
 
 
 def ensure_ffmpeg_ready(log, force_rebuild: bool = False) -> bool:
-    if not _ensure_embedded_git_subtree(
+    if not _ensure_upstream_git_checkout(
         FFMPEG_SOURCE_DIR,
-        FFMPEG_GIT_URLS[0],
+        FFMPEG_GIT_URLS,
         "configure",
         "FFmpeg",
         log,
@@ -2591,7 +2739,7 @@ def ensure_ffmpeg_ready(log, force_rebuild: bool = False) -> bool:
         log("ERROR: FFmpeg build finished, but the executable/runtime set is incomplete.")
         return False
     log(
-        f"ERROR: No FFmpeg source subtree was found at {FFMPEG_SOURCE_DIR}, "
+        f"ERROR: No usable FFmpeg source checkout was found at {FFMPEG_SOURCE_DIR}, "
         "and no FFmpeg build exists in binaries/ffmpeg-build."
     )
     return False
@@ -2600,64 +2748,104 @@ def ensure_ffmpeg_ready(log, force_rebuild: bool = False) -> bool:
 def update_ytdlp_installation() -> tuple[bool, list[str]]:
     messages: list[str] = []
     git = shutil.which("git")
-    if not git:
-        return False, ["ERROR: Git was not found, so the yt-dlp Git subtree could not be managed."]
-    if not _app_git_checkout(git):
+    required = "yt_dlp/__main__.py"
+    if not _clear_empty_checkout_destination(YTDLP_SOURCE_DIR, "yt-dlp", messages.append):
+        return False, messages
+
+    if not os.path.exists(YTDLP_SOURCE_DIR):
+        if not git:
+            return False, ["ERROR: Git was not found, so yt-dlp could not be cloned."]
+        messages.append(f"Cloning yt-dlp as an independent checkout into {YTDLP_SOURCE_DIR}...")
+        if not _clone_upstream_checkout(
+            git, YTDLP_SOURCE_DIR, YTDLP_GIT_URL, required, "yt-dlp", messages.append, "master",
+        ):
+            return False, messages
+        messages.append("yt-dlp source checkout was created without modifying the downloader Git repository.")
+    elif not _git_checkout_ready(YTDLP_SOURCE_DIR, required):
         return False, [
-            f"ERROR: {APP_SOURCE_DIR} is not the root of a Git checkout; yt-dlp must be managed as an application subtree."
+            f"ERROR: {YTDLP_SOURCE_DIR} exists but does not contain yt_dlp/__main__.py; "
+            "the folder was left untouched."
         ]
 
-    required = "yt_dlp/__main__.py"
-    prefix = os.path.relpath(YTDLP_SOURCE_DIR, APP_SOURCE_DIR).replace(os.sep, "/")
-    if not _git_checkout_ready(YTDLP_SOURCE_DIR, required):
-        if os.path.exists(YTDLP_SOURCE_DIR):
-            return False, [
-                f"ERROR: {YTDLP_SOURCE_DIR} exists but is not a valid yt-dlp subtree."
-            ]
-        messages.append(f"Adding yt-dlp as a Git subtree at {prefix}...")
-        added, output = _add_git_subtree(git, prefix, YTDLP_GIT_URL, "master")
-        if output:
-            messages.extend(line for line in output.splitlines() if line.strip())
-        if not added or not _git_checkout_ready(YTDLP_SOURCE_DIR, required):
-            messages.append("ERROR: Could not add the yt-dlp Git subtree.")
+    changed = False
+    if git:
+        actual_root = _git_worktree_root(git, YTDLP_SOURCE_DIR)
+        if actual_root == _normalized_path(YTDLP_SOURCE_DIR):
+            if _git_origin_matches(git, YTDLP_SOURCE_DIR, YTDLP_GIT_URL):
+                before_code, before_output = _run_update_command(
+                    [git, "rev-parse", "HEAD"], timeout=30, cwd=YTDLP_SOURCE_DIR,
+                )
+                if before_code == 0 and before_output.strip():
+                    before_revision = before_output.strip().splitlines()[-1]
+                    messages.append("Updating yt-dlp standalone Git checkout...")
+                    pull_code, pull_output = _run_update_command(
+                        [git, "pull", "--ff-only"], timeout=600, cwd=YTDLP_SOURCE_DIR,
+                    )
+                    if pull_output:
+                        messages.extend(line for line in pull_output.splitlines() if line.strip())
+                    if pull_code != 0:
+                        messages.append(
+                            "WARNING: yt-dlp could not be updated (for example, because its source has local changes); "
+                            "the existing checkout will be used."
+                        )
+                    else:
+                        after_code, after_output = _run_update_command(
+                            [git, "rev-parse", "HEAD"], timeout=30, cwd=YTDLP_SOURCE_DIR,
+                        )
+                        if after_code == 0 and after_output.strip():
+                            after_revision = after_output.strip().splitlines()[-1]
+                            changed = before_revision != after_revision
+                            if changed:
+                                messages.append(f"yt-dlp runtime updated: {before_revision[:12]} -> {after_revision[:12]}")
+                            else:
+                                messages.append("yt-dlp standalone checkout is already up to date.")
+                        else:
+                            messages.append("WARNING: yt-dlp was pulled, but its new revision could not be verified.")
+                else:
+                    messages.append("WARNING: Could not read the existing yt-dlp Git revision; using the current checkout.")
+            else:
+                messages.append(
+                    "WARNING: yt-dlp is a Git checkout with an unexpected origin; "
+                    "it was not updated and will be used as-is."
+                )
+        elif actual_root == _normalized_path(APP_SOURCE_DIR):
+            prefix = os.path.relpath(YTDLP_SOURCE_DIR, APP_SOURCE_DIR).replace(os.sep, "/")
+            if _app_tracks_subtree_file(git, prefix, required) and _app_has_subtree_history(git, prefix):
+                status_code, status_output = _run_update_command(
+                    [git, "status", "--porcelain"], timeout=30, cwd=APP_SOURCE_DIR,
+                )
+                if status_code == 0 and not status_output.strip():
+                    before_code, before_output = _run_update_command(
+                        [git, "rev-parse", "HEAD"], timeout=30, cwd=APP_SOURCE_DIR,
+                    )
+                    pulled, pull_output = _pull_git_subtree(git, prefix, YTDLP_GIT_URL, "master")
+                    if pull_output:
+                        messages.extend(line for line in pull_output.splitlines() if line.strip())
+                    if pulled and before_code == 0 and before_output.strip():
+                        after_code, after_output = _run_update_command(
+                            [git, "rev-parse", "HEAD"], timeout=30, cwd=APP_SOURCE_DIR,
+                        )
+                        if after_code == 0 and after_output.strip():
+                            changed = before_output.strip().splitlines()[-1] != after_output.strip().splitlines()[-1]
+                else:
+                    messages.append(
+                        "The existing yt-dlp source is an application Git subtree. Its automatic update was skipped "
+                        "because the downloader repository has uncommitted changes; the existing source will be used."
+                    )
+            else:
+                messages.append(
+                    "WARNING: yt-dlp is inside the app Git worktree but is not a verified subtree; "
+                    "it will be used without modifying the parent repository."
+                )
+        elif actual_root is None:
+            messages.append("WARNING: yt-dlp source is not a Git checkout; using it without automatic updates.")
+        else:
+            messages.append(f"ERROR: yt-dlp belongs to an unexpected Git worktree: {actual_root}")
             return False, messages
-    elif os.path.exists(os.path.join(YTDLP_SOURCE_DIR, ".git")):
-        messages.append(
-            "ERROR: binaries/yt-dlp is still an independent Git clone. "
-            "Convert it to an application Git subtree before updating; the existing folder was left untouched."
-        )
-        return False, messages
-
-    before_code, before_output = _run_update_command(
-        [git, "rev-parse", "HEAD"], timeout=30, cwd=APP_SOURCE_DIR,
-    )
-    if before_code != 0 or not before_output.strip():
-        messages.append("ERROR: Could not read the application Git revision before updating yt-dlp.")
-        return False, messages
-    before_revision = before_output.strip().splitlines()[-1]
-
-    messages.append(f"Updating yt-dlp Git subtree at {prefix}...")
-    pulled, output = _pull_git_subtree(git, prefix, YTDLP_GIT_URL, "master")
-    if output:
-        messages.extend(line for line in output.splitlines() if line.strip())
-    if not pulled:
-        messages.append("ERROR: yt-dlp subtree update failed; the existing source tree was retained.")
-        return False, messages
-    after_code, after_output = _run_update_command(
-        [git, "rev-parse", "HEAD"], timeout=30, cwd=APP_SOURCE_DIR,
-    )
-    if after_code != 0 or not after_output.strip():
-        messages.append("ERROR: yt-dlp subtree pull completed, but its revision could not be verified.")
-        return False, messages
-    after_revision = after_output.strip().splitlines()[-1]
-    if before_revision != after_revision:
-        messages.append(f"yt-dlp runtime updated: {before_revision[:12]} -> {after_revision[:12]}")
-    else:
-        messages.append("yt-dlp Git subtree is already up to date.")
 
     source_main = _ytdlp_source_main()
     if not source_main:
-        messages.append("ERROR: The yt-dlp source subtree is missing yt_dlp/__main__.py.")
+        messages.append("ERROR: The yt-dlp source checkout is missing yt_dlp/__main__.py.")
         return False, messages
     verify_code, version_output = _run_update_command(
         [sys.executable, source_main, "--version"], timeout=30,
@@ -2665,9 +2853,9 @@ def update_ytdlp_installation() -> tuple[bool, list[str]]:
     if version_output:
         messages.append(f"yt-dlp source version: {version_output.splitlines()[-1]}")
     if verify_code == 0:
-        messages.append("yt-dlp Git subtree is updated and executable.")
+        messages.append("yt-dlp source is executable and ready.")
         return True, messages
-    messages.append("ERROR: The yt-dlp source subtree could not be executed.")
+    messages.append("ERROR: The yt-dlp source checkout could not be executed.")
     return False, messages
 
 
@@ -4774,6 +4962,21 @@ class App:
             overall_success = overall_success and app_success
             any_changed = any_changed or app_changed
             results.append(app_summary)
+            if app_success and app_changed and not _ffmpeg_build_profile_ready():
+                update_log(
+                    "The application update changed the embedded FFmpeg source or build profile; "
+                    "rebuilding FFmpeg in binaries/ffmpeg-build..."
+                )
+                try:
+                    rebuilt = ensure_ffmpeg_ready(update_log, force_rebuild=True)
+                except Exception as exc:
+                    update_log(f"ERROR: FFmpeg rebuild after the application update failed: {exc}")
+                    rebuilt = False
+                if not rebuilt:
+                    overall_success = False
+                    results.append("The application updated, but the matching FFmpeg rebuild failed.")
+                else:
+                    results.append("FFmpeg was rebuilt successfully after the application update.")
         except Exception as exc:
             overall_success = False
             results.append(f"Application update failed unexpectedly: {exc}")
@@ -5177,7 +5380,7 @@ class App:
         if not get_ytdlp_command():
             messagebox.showerror(
                 "yt-dlp missing",
-                "The cloned binaries/yt-dlp checkout could not be started. Check the startup log.",
+                "The binaries/yt-dlp source checkout could not be started. Check the startup log.",
             )
             return
         mode = self.mode_var.get()
