@@ -24,8 +24,8 @@ from typing import Iterable, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 SCRIPT_DIR = os.path.abspath(os.path.dirname(__file__))
-APP_VERSION = "2026.11.15.3"
-FFMPEG_BUILD_PROFILE = "all-vendors-win-linux-v5-required-codecs"
+APP_VERSION = "2026.11.22.1"
+FFMPEG_BUILD_PROFILE = "all-vendors-win-linux-v6-direct-subtree-build"
 WINDOWS_FFMPEG_BUILD_TOOLCHAIN: Optional[str] = None
 AMD_PCI_VENDOR_ID = "0x1002"
 INTEL_PCI_VENDOR_ID = "0x8086"
@@ -1374,6 +1374,55 @@ def _pull_git_subtree(git: str, prefix: str, url: str, branch: str = "master") -
     return code == 0, output
 
 
+def _add_git_subtree(git: str, prefix: str, url: str, branch: str = "master") -> tuple[bool, str]:
+    code, output = _run_update_command(
+        [git, "subtree", "add", "--prefix=" + prefix, url, branch, "--squash"],
+        timeout=1800,
+        cwd=APP_SOURCE_DIR,
+    )
+    return code == 0, output
+
+
+def _ensure_embedded_git_subtree(
+    path: str, url: str, required_relpath: str, label: str, log,
+    branch: str = "master",
+) -> bool:
+    """Ensure a source directory is supplied by the application's Git subtree."""
+    git = shutil.which("git")
+    if not git:
+        log(f"ERROR: Git is required to manage the {label} subtree.")
+        return False
+    if not _app_git_checkout(git):
+        log(f"ERROR: {APP_SOURCE_DIR} must be the root of a Git checkout to manage {label} as a subtree.")
+        return False
+
+    prefix = os.path.relpath(path, APP_SOURCE_DIR).replace(os.sep, "/")
+    if _git_checkout_ready(path, required_relpath):
+        nested_git = os.path.join(path, ".git")
+        if os.path.exists(nested_git):
+            log(
+                f"ERROR: {label} at {path} is still an independent Git clone, not an application Git subtree. "
+                "Move/remove that clone and add the subtree once; this script will not delete it automatically."
+            )
+            return False
+        return True
+
+    if os.path.exists(path):
+        log(f"ERROR: {path} exists but is not a valid {label} subtree.")
+        return False
+
+    log(f"Adding {label} as an embedded Git subtree at {prefix}...")
+    added, output = _add_git_subtree(git, prefix, url, branch)
+    if output:
+        for line in output.splitlines():
+            if line.strip():
+                log(f"[{label}-subtree] {line}")
+    if not added or not _git_checkout_ready(path, required_relpath):
+        log(f"ERROR: Could not add the {label} Git subtree at {prefix}.")
+        return False
+    return True
+
+
 def _msys2_package_prefix(msystem: Optional[str]) -> Optional[str]:
     return {
         "UCRT64": "mingw-w64-ucrt-x86_64",
@@ -1422,46 +1471,37 @@ def _prepare_windows_hardware_build_dependencies(
 
 
 def _windows_ffmpeg_build_workspace(log) -> Optional[str]:
-    candidate = os.path.abspath(os.path.join(FFMPEG_OUTPUT_DIR, "workspace"))
+    """Use binaries/ffmpeg-build itself as the Windows FFmpeg object/build tree."""
+    candidate = os.path.abspath(FFMPEG_OUTPUT_DIR)
     try:
         os.makedirs(candidate, exist_ok=True)
-        short_candidate = _windows_short_path(candidate)
-        log(f"Using FFmpeg build workspace inside the binaries folder: {short_candidate}")
-        return short_candidate
+        log(f"Using the FFmpeg build directory directly (no copied workspace): {candidate}")
+        return candidate
     except OSError as exc:
-        log(f"ERROR: Could not create the in-folder FFmpeg build workspace: {exc}")
+        log(f"ERROR: Could not create FFmpeg build directory: {exc}")
         return None
 
 
 def _prepare_windows_ffmpeg_workspace(log) -> Optional[str]:
-    workspace = _windows_ffmpeg_build_workspace(log)
-    if not workspace:
+    """Prepare the real build directory without copying the FFmpeg source tree."""
+    build_dir = _windows_ffmpeg_build_workspace(log)
+    if not build_dir:
         return None
-    configure = os.path.join(workspace, "configure")
-    configured = os.path.join(workspace, "ffbuild", "config.mak")
-    if not os.path.isfile(configured):
-        try:
-            if os.path.isdir(workspace):
-                shutil.rmtree(workspace)
-            elif os.path.exists(workspace):
-                os.remove(workspace)
-            log(f"Copying FFmpeg source to no-space build workspace: {workspace}")
-            shutil.copytree(
-                FFMPEG_SOURCE_DIR, workspace,
-                ignore=shutil.ignore_patterns(
-                    ".git", "*.exe", "*.o", "*.a", "*.d", "config.h", "config_components.h",
-                ),
-            )
-            stale_config = os.path.join(workspace, "ffbuild", "config.mak")
-            if os.path.isfile(stale_config):
-                os.remove(stale_config)
-        except Exception as exc:
-            log(f"ERROR: Could not prepare FFmpeg build workspace: {exc}")
-            return None
+    configure = os.path.join(FFMPEG_SOURCE_DIR, "configure")
     if not os.path.isfile(configure):
-        log(f"ERROR: FFmpeg configure script is missing from build workspace: {workspace}")
+        log(f"ERROR: FFmpeg source configure script is missing: {configure}")
         return None
-    return workspace
+    obsolete_workspace = os.path.join(build_dir, "workspace")
+    if os.path.isdir(obsolete_workspace):
+        try:
+            shutil.rmtree(obsolete_workspace)
+            log("Removed the obsolete copied FFmpeg workspace; compilation now runs directly in ffmpeg-build.")
+        except OSError as exc:
+            log(f"ERROR: Could not remove obsolete FFmpeg workspace: {exc}")
+            return None
+    log(f"FFmpeg source (read-only build input): {FFMPEG_SOURCE_DIR}")
+    log(f"FFmpeg object files, generated headers and makefiles: {build_dir}")
+    return build_dir
 
 
 def _parse_amf_header_version(version_header: str) -> Optional[tuple[int, int, int, int]]:
@@ -1673,12 +1713,21 @@ def _build_ffmpeg_windows(log) -> bool:
     workspace = _prepare_windows_ffmpeg_workspace(log)
     if not workspace:
         return False
+    source_path_for_configure = _windows_short_path(FFMPEG_SOURCE_DIR)
+    if re.search(r"\s", source_path_for_configure):
+        log(
+            "ERROR: FFmpeg requires a whitespace-free source path for this out-of-tree Windows build, "
+            "but Windows could not provide an 8.3 short path. Enable 8.3 short names for the source volume "
+            "or move the project to a path without spaces."
+        )
+        return False
     staged_install = os.path.join(workspace, "_shared_install")
 
     if toolchain == "msys2":
         bash, toolchain_bin, msystem = msys2_tools
         env = os.environ.copy()
         env["FFMPEG_BUILD_WINDOWS"] = workspace
+        env["FFMPEG_SOURCE_WINDOWS"] = source_path_for_configure
         env["CHERE_INVOKING"] = "1"
         env["MSYS2_PATH_TYPE"] = "inherit"
         if msystem:
@@ -1695,8 +1744,13 @@ def _build_ffmpeg_windows(log) -> bool:
         build_script = r"""
 set -o pipefail
 BUILDROOT="$(cygpath -u "$FFMPEG_BUILD_WINDOWS" 2>/dev/null || printf '%s' "$FFMPEG_BUILD_WINDOWS")"
+SOURCE_ROOT="$(cygpath -u "$FFMPEG_SOURCE_WINDOWS" 2>/dev/null || printf '%s' "$FFMPEG_SOURCE_WINDOWS")"
 INSTALLROOT="$BUILDROOT/_shared_install"
 cd "$BUILDROOT" || exit 90
+if [ ! -f "$SOURCE_ROOT/configure" ]; then
+    echo "ERROR: FFmpeg source configure script is missing: $SOURCE_ROOT/configure"
+    exit 89
+fi
 
 if ! command -v make >/dev/null 2>&1; then
     echo "ERROR: GNU make is missing from the MSYS2 environment. Install package: make"
@@ -1788,7 +1842,7 @@ CONFIGURE_ARGS+=("${EXTRA_FLAGS[@]}")
 
 echo "FFmpeg configure extra C flags: ${EXTRA_CFLAGS[*]:-(none)}"
 echo "FFmpeg configure hardware flags: ${EXTRA_FLAGS[*]:-(autodetect only)}"
-bash ./configure "${CONFIGURE_ARGS[@]}"
+bash "$SOURCE_ROOT/configure" "${CONFIGURE_ARGS[@]}"
 CONFIGURE_STATUS=$?
 if [ "$CONFIGURE_STATUS" -ne 0 ]; then
     echo "ERROR: FFmpeg configure failed with code $CONFIGURE_STATUS."
@@ -1813,6 +1867,7 @@ make install || exit $?
     else:
         bash, make, env, shell_usr_bin = msvc_tools
         env["FFMPEG_BUILD_WINDOWS"] = workspace
+        env["FFMPEG_SOURCE_WINDOWS"] = source_path_for_configure
         amf_include = _prepare_windows_amf_headers(workspace, log)
         lame_paths = _prepare_msvc_lame(workspace, env, log)
         if not lame_paths:
@@ -1823,8 +1878,13 @@ make install || exit $?
         build_script = r"""
 set -o pipefail
 BUILDROOT="$(cygpath -u "$FFMPEG_BUILD_WINDOWS" 2>/dev/null || printf '%s' "$FFMPEG_BUILD_WINDOWS")"
+SOURCE_ROOT="$(cygpath -u "$FFMPEG_SOURCE_WINDOWS" 2>/dev/null || printf '%s' "$FFMPEG_SOURCE_WINDOWS")"
 INSTALLROOT="$BUILDROOT/_shared_install"
 cd "$BUILDROOT" || exit 90
+if [ ! -f "$SOURCE_ROOT/configure" ]; then
+    echo "ERROR: FFmpeg source configure script is missing: $SOURCE_ROOT/configure"
+    exit 89
+fi
 
 if ! command -v make >/dev/null 2>&1; then
     echo "ERROR: GNU Make is unavailable in the selected Bash environment."
@@ -1882,7 +1942,7 @@ echo "FFmpeg configure toolchain: MSVC"
 echo "FFmpeg configure extra C flags: ${EXTRA_CFLAGS[*]}"
 echo "FFmpeg configure extra linker flags: ${EXTRA_LDFLAGS[*]}"
 echo "FFmpeg configure hardware flags: ${EXTRA_FLAGS[*]}"
-bash ./configure "${CONFIGURE_ARGS[@]}"
+bash "$SOURCE_ROOT/configure" "${CONFIGURE_ARGS[@]}"
 CONFIGURE_STATUS=$?
 if [ "$CONFIGURE_STATUS" -ne 0 ]; then
     echo "ERROR: FFmpeg MSVC configure failed with code $CONFIGURE_STATUS."
@@ -2366,25 +2426,49 @@ def update_ffmpeg_source_checkout(log) -> tuple[bool, bool, str]:
         [git, "rev-parse", "--is-inside-work-tree"], timeout=30, cwd=FFMPEG_SOURCE_DIR,
     )
     is_git_checkout = git_probe_code == 0 and git_probe_output.strip().lower().endswith("true")
+    if is_git_checkout:
+        message = (
+            "binaries/ffmpeg is still an independent Git clone, not an application Git subtree. "
+            "Convert it to a subtree before updating; the existing source folder was left untouched."
+        )
+        log(f"ERROR: {message}")
+        return False, False, message
     if not is_git_checkout:
         log(
             "FFmpeg source folder is an embedded Git subtree. "
             "Pulling subtree updates..."
         )
+        before_code, before_output = _run_update_command(
+            [git, "rev-parse", "HEAD"], timeout=30, cwd=APP_SOURCE_DIR,
+        )
+        if before_code != 0 or not before_output.strip():
+            message = "Could not read the application Git revision before updating the FFmpeg subtree."
+            log(f"ERROR: {message}")
+            return False, False, message
+        before_revision = before_output.strip().splitlines()[-1]
+        prefix = os.path.relpath(FFMPEG_SOURCE_DIR, APP_SOURCE_DIR).replace(os.sep, "/")
         for repo_url in FFMPEG_GIT_URLS:
-            pulled, output = _pull_git_subtree(
-                git,
-                os.path.relpath(FFMPEG_SOURCE_DIR, APP_SOURCE_DIR),
-                repo_url,
-            )
+            pulled, output = _pull_git_subtree(git, prefix, repo_url, "master")
             if output:
                 for line in output.splitlines():
                     if line.strip():
                         log(f"[ffmpeg-subtree] {line}")
             if pulled:
-                message = "FFmpeg Git subtree was updated. Rebuilding the compiled FFmpeg output now."
+                after_code, after_output = _run_update_command(
+                    [git, "rev-parse", "HEAD"], timeout=30, cwd=APP_SOURCE_DIR,
+                )
+                if after_code != 0 or not after_output.strip():
+                    message = "FFmpeg subtree pull completed, but the application revision could not be verified."
+                    log(f"ERROR: {message}")
+                    return False, False, message
+                after_revision = after_output.strip().splitlines()[-1]
+                changed = before_revision != after_revision
+                if changed:
+                    message = "FFmpeg Git subtree was updated. Rebuilding the compiled FFmpeg output now."
+                else:
+                    message = "FFmpeg Git subtree is already up to date. No rebuild is needed."
                 log(message)
-                return True, True, message
+                return True, changed, message
         message = "Could not pull the FFmpeg Git subtree. The existing source tree and compiled FFmpeg were left unchanged."
         log(f"ERROR: {message}")
         return False, False, message
@@ -2431,12 +2515,13 @@ def update_ffmpeg_source_checkout(log) -> tuple[bool, bool, str]:
 
 
 def ensure_ffmpeg_ready(log, force_rebuild: bool = False) -> bool:
-    if not _prepare_git_dependency(
+    if not _ensure_embedded_git_subtree(
         FFMPEG_SOURCE_DIR,
         FFMPEG_GIT_URLS[0],
         "configure",
-        "FFmpeg source",
+        "FFmpeg",
         log,
+        branch="master",
     ):
         log(
             f"ERROR: Could not create the FFmpeg source checkout at {FFMPEG_SOURCE_DIR}. "
@@ -2467,16 +2552,9 @@ def ensure_ffmpeg_ready(log, force_rebuild: bool = False) -> bool:
                     os.remove(FFMPEG_BUILD_MARKER)
             except OSError as exc:
                 log(f"WARNING: Could not invalidate the FFmpeg build marker: {exc}")
-            if sys.platform == "win32":
-                workspace = _windows_ffmpeg_build_workspace(log)
-                if workspace:
-                    try:
-                        if os.path.isdir(workspace):
-                            shutil.rmtree(workspace)
-                            log("Cleared the old Windows FFmpeg compile workspace so the updated Git source is recopied.")
-                    except OSError as exc:
-                        log(f"ERROR: Could not refresh the Windows FFmpeg build workspace: {exc}")
-                        return False
+            # The Windows build now runs directly in binaries/ffmpeg-build.
+            # Keep the directory in place; make distclean in the build scripts
+            # removes stale generated configuration before the next compilation.
         elif not profile_ready and (ffmpeg or ffprobe):
             log("FFmpeg build profile changed; rebuilding once for AMD + Intel + NVIDIA and Linux support...")
         elif sys.platform == "win32" and ffmpeg and ffprobe and not dll_ready:
@@ -2522,47 +2600,72 @@ def ensure_ffmpeg_ready(log, force_rebuild: bool = False) -> bool:
 def update_ytdlp_installation() -> tuple[bool, list[str]]:
     messages: list[str] = []
     git = shutil.which("git")
-    if not _git_checkout_ready(YTDLP_SOURCE_DIR, "yt_dlp/__main__.py"):
-        if not git:
-            messages.append("ERROR: Git was not found, so the yt-dlp source subtree could not be created.")
-            return False, messages
-        messages.append("Creating yt-dlp source checkout...")
-        code, output = _run_update_command(
-            [git, "clone", "--depth", "1", YTDLP_GIT_URL, YTDLP_SOURCE_DIR],
-            timeout=900,
-            cwd=APP_SOURCE_DIR,
-        )
+    if not git:
+        return False, ["ERROR: Git was not found, so the yt-dlp Git subtree could not be managed."]
+    if not _app_git_checkout(git):
+        return False, [
+            f"ERROR: {APP_SOURCE_DIR} is not the root of a Git checkout; yt-dlp must be managed as an application subtree."
+        ]
+
+    required = "yt_dlp/__main__.py"
+    prefix = os.path.relpath(YTDLP_SOURCE_DIR, APP_SOURCE_DIR).replace(os.sep, "/")
+    if not _git_checkout_ready(YTDLP_SOURCE_DIR, required):
+        if os.path.exists(YTDLP_SOURCE_DIR):
+            return False, [
+                f"ERROR: {YTDLP_SOURCE_DIR} exists but is not a valid yt-dlp subtree."
+            ]
+        messages.append(f"Adding yt-dlp as a Git subtree at {prefix}...")
+        added, output = _add_git_subtree(git, prefix, YTDLP_GIT_URL, "master")
         if output:
             messages.extend(line for line in output.splitlines() if line.strip())
-        if code != 0 or not _git_checkout_ready(YTDLP_SOURCE_DIR, "yt_dlp/__main__.py"):
-            messages.append("ERROR: Could not create the yt-dlp source checkout.")
+        if not added or not _git_checkout_ready(YTDLP_SOURCE_DIR, required):
+            messages.append("ERROR: Could not add the yt-dlp Git subtree.")
             return False, messages
+    elif os.path.exists(os.path.join(YTDLP_SOURCE_DIR, ".git")):
+        messages.append(
+            "ERROR: binaries/yt-dlp is still an independent Git clone. "
+            "Convert it to an application Git subtree before updating; the existing folder was left untouched."
+        )
+        return False, messages
+
+    before_code, before_output = _run_update_command(
+        [git, "rev-parse", "HEAD"], timeout=30, cwd=APP_SOURCE_DIR,
+    )
+    if before_code != 0 or not before_output.strip():
+        messages.append("ERROR: Could not read the application Git revision before updating yt-dlp.")
+        return False, messages
+    before_revision = before_output.strip().splitlines()[-1]
+
+    messages.append(f"Updating yt-dlp Git subtree at {prefix}...")
+    pulled, output = _pull_git_subtree(git, prefix, YTDLP_GIT_URL, "master")
+    if output:
+        messages.extend(line for line in output.splitlines() if line.strip())
+    if not pulled:
+        messages.append("ERROR: yt-dlp subtree update failed; the existing source tree was retained.")
+        return False, messages
+    after_code, after_output = _run_update_command(
+        [git, "rev-parse", "HEAD"], timeout=30, cwd=APP_SOURCE_DIR,
+    )
+    if after_code != 0 or not after_output.strip():
+        messages.append("ERROR: yt-dlp subtree pull completed, but its revision could not be verified.")
+        return False, messages
+    after_revision = after_output.strip().splitlines()[-1]
+    if before_revision != after_revision:
+        messages.append(f"yt-dlp runtime updated: {before_revision[:12]} -> {after_revision[:12]}")
+    else:
+        messages.append("yt-dlp Git subtree is already up to date.")
+
     source_main = _ytdlp_source_main()
     if not source_main:
-        messages.append("ERROR: The yt-dlp source subtree was not found at binaries/yt-dlp.")
+        messages.append("ERROR: The yt-dlp source subtree is missing yt_dlp/__main__.py.")
         return False, messages
-    git = shutil.which("git")
-    if not git:
-        messages.append("WARNING: Git was not found on PATH, so yt-dlp could not be updated.")
-    else:
-        messages.append("Checking yt-dlp source checkout for updates...")
-        code, output = _run_update_command(
-            [git, "pull", "--ff-only"],
-            timeout=300,
-            cwd=YTDLP_SOURCE_DIR,
-        )
-        if output:
-            messages.extend(line for line in output.splitlines() if line.strip())
-        if code == 0:
-            messages.append("yt-dlp source checkout is up to date.")
-        else:
-            messages.append("WARNING: Could not pull the yt-dlp source checkout; using the existing source.")
     verify_code, version_output = _run_update_command(
         [sys.executable, source_main, "--version"], timeout=30,
     )
     if version_output:
         messages.append(f"yt-dlp source version: {version_output.splitlines()[-1]}")
     if verify_code == 0:
+        messages.append("yt-dlp Git subtree is updated and executable.")
         return True, messages
     messages.append("ERROR: The yt-dlp source subtree could not be executed.")
     return False, messages
