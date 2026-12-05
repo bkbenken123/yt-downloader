@@ -4590,6 +4590,11 @@ class Worker(threading.Thread):
             )
             and not (
                 bool(self.opts.get("embed_metadata", False))
+                and is_youtube_music_url(url)
+                and target_container in COVER_ART_AUDIO_CONTAINERS
+            )
+            and not (
+                bool(self.opts.get("embed_metadata", False))
                 and target_container == "m4a"
             )
         )
